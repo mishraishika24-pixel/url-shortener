@@ -71,10 +71,10 @@ def test_resolve_returns_url_and_increments_access_count(service):
     created = service.create_short_url(original_url="https://example.com/g")
 
     resolved_first = service.resolve(created.code)
-    resolved_second = service.resolve(created.code)
+    service.resolve(created.code)
 
-    assert resolved_first.original_url == "https://example.com/g"
-    assert resolved_second.access_count == 2
+    assert resolved_first == "https://example.com/g"
+    assert service.get_metadata(created.code).access_count == 2
 
 
 def test_resolve_unknown_code_raises_not_found(service):

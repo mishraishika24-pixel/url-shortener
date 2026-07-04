@@ -19,10 +19,8 @@ router = APIRouter(tags=["redirect"])
 def redirect_to_original_url(
     code: str, service: UrlService = Depends(get_url_service)
 ) -> RedirectResponse:
-    short_url = service.resolve(code)
+    original_url = service.resolve(code)
     # 302 (not 301): a 301 would let browsers cache the redirect
     # permanently, so repeat visits would never hit the server again and
     # access_count would stop reflecting real traffic. Documented trade-off.
-    return RedirectResponse(
-        url=short_url.original_url, status_code=status.HTTP_302_FOUND
-    )
+    return RedirectResponse(url=original_url, status_code=status.HTTP_302_FOUND)

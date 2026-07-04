@@ -16,6 +16,7 @@ from app.api.routes.redirect import router as redirect_router
 from app.api.routes.urls import router as urls_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.services.cache import ShortUrlCache
 
 logger = logging.getLogger("app.main")
 
@@ -32,6 +33,12 @@ def create_app() -> FastAPI:
 
     app.add_middleware(RequestLoggingMiddleware)
     register_exception_handlers(app)
+
+    # One cache instance for the lifetime of the app, shared across all
+    # requests via app.state (see app.api.deps.get_short_url_cache).
+    app.state.short_url_cache = ShortUrlCache(
+        maxsize=settings.cache_max_size, ttl_seconds=settings.cache_ttl_seconds
+    )
 
     app.include_router(health_router)
     app.include_router(urls_router)

@@ -22,6 +22,7 @@ from app.core.exceptions import (
 )
 from app.models.short_url import ShortUrl
 from app.repositories.url_repository import UrlRepository
+from app.services.cache import ShortUrlCache
 from app.services.code_generator import generate_code
 
 logger = logging.getLogger("app.url_service")
@@ -39,9 +40,24 @@ def _is_expired(expires_at: datetime | None) -> bool:
 
 
 class UrlService:
-    def __init__(self, repository: UrlRepository, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        repository: UrlRepository,
+        settings: Settings | None = None,
+        cache: ShortUrlCache | None = None,
+    ) -> None:
         self._repo = repository
         self._settings = settings or get_settings()
+        # Deliberately `is None`, not `or`: ShortUrlCache defines __len__,
+        # so a freshly constructed (empty) cache is falsy and `or` would
+        # silently replace a valid empty cache passed in by the caller.
+        self._cache = (
+            cache
+            if cache is not None
+            else ShortUrlCache(
+                maxsize=self._settings.cache_max_size, ttl_seconds=self._settings.cache_ttl_seconds
+            )
+        )
 
     def create_short_url(
         self,
@@ -90,19 +106,33 @@ class UrlService:
                 continue
         raise CodeGenerationExhaustedError(max_attempts)
 
-    def resolve(self, code: str) -> ShortUrl:
+    def resolve(self, code: str) -> str:
         """Look up the target URL for a redirect and record the hit.
 
-        Raises if the code doesn't exist or has expired; the caller
-        (the redirect route) never sees an inactive link as "found".
+        Returns just the original URL (not the full ShortUrl row) because
+        that's all a cache hit can cheaply provide — the redirect route
+        doesn't need anything else. Raises if the code doesn't exist or
+        has expired; the caller never sees an inactive link as "found".
         """
+        cached = self._cache.get(code)
+        if cached is not None:
+            if _is_expired(cached.expires_at):
+                # The cache entry itself hasn't hit its TTL yet, but the
+                # link's own expiration has passed; treat it as gone and
+                # evict it so it isn't served again before the TTL clears it.
+                self._cache.invalidate(code)
+                raise ShortUrlExpiredError(code)
+            self._repo.increment_access_count(code)
+            return cached.original_url
+
         short_url = self._repo.get_by_code(code)
         if short_url is None:
             raise ShortUrlNotFoundError(code)
         if _is_expired(short_url.expires_at):
             raise ShortUrlExpiredError(code)
         self._repo.increment_access_count(code)
-        return short_url
+        self._cache.set(code, short_url.original_url, short_url.expires_at)
+        return short_url.original_url
 
     def get_metadata(self, code: str) -> ShortUrl:
         """Returns metadata for a code regardless of expiration.
