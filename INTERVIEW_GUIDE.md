@@ -590,6 +590,216 @@ Volunteering this list unprompted, with a clear one-line fix for each, reads as 
 - **Errors:** one central handler maps domain exceptions to `409`/`404`/`410`/`503`, Pydantic validation to `422`, and anything else to a generic `500` with full detail only in the logs.
 - **Health:** `/health` = am I alive (no DB check); `/ready` = can I serve real traffic (DB check, `503` if not).
 - **Tests:** 43 tests, ~98% coverage, in-memory SQLite for speed, a special file-based-DB fixture for the one true concurrency test.
-- **Deploy:** one Docker image, two roles (`api`/`migrate`) via command override, wired in `docker-compose.yml` with health-based startup ordering.
+- **Deploy:** one Docker image, two roles (`api`/`migrate`) via command override, wired in `docker-compose.yml` with health-based startup ordering. Actually deployed and verified end-to-end on a real DigitalOcean droplet, including the real concurrency race over the public internet (Part 19).
 - **Scale:** stateless API, correctness comes from the database, not from app-level memory — safe to run more copies; the cache is the one thing that doesn't automatically get better with more copies (documented, with a stated fix).
 - **Biggest interview trap to avoid:** don't just say "I used a database" — say *why* a unique constraint and an atomic UPDATE are what actually make this safe under concurrency, since that's precisely what the spec is testing for.
+
+---
+
+## Part 19 — Real Cloud Deployment (DigitalOcean)
+
+This section documents an actual, live deployment of this exact codebase to DigitalOcean — not a hypothetical. Everything below (IDs, IP, command output) is real, captured during the deployment. Being able to say "I didn't just design for a cloud VM, I deployed to one and hit it over the public internet" is a strong signal in an interview.
+
+### 19.1 Why this shape (single droplet + Docker Compose)
+
+The original design assumed "deployment to a cloud VM running `docker compose up`" as the simplest production-shaped target for a service this size. This deployment reuses that assumption exactly:
+
+| Option | Why not chosen |
+|---|---|
+| DigitalOcean App Platform | Would mean re-modeling the 2-service Compose stack (api + migrate, plus a managed DB) as separate App Platform components — more account setup for no interview-relevant benefit here. |
+| Managed Kubernetes (DOKS) | Massive overkill for a single-node demo of a two-container service. |
+| Single Droplet + Docker Compose (chosen) | Reuses `docker-compose.yml` verbatim, fastest to stand up and tear down. |
+
+### 19.2 Sizing decision
+
+| Slug | RAM | Disk | Price/mo | Verdict |
+|---|---|---|---|---|
+| `s-1vcpu-512mb-10gb` | 512MB | 10GB | $4 | Rejected — its 10GB disk is below the 25GB minimum required by the `docker-20-04` marketplace image (verified directly: `doctl compute image list --public` reports `min_disk_size: 25` for that image). |
+| `s-1vcpu-1gb` (chosen) | 1GB | 25GB | $6 | Smallest size that satisfies the marketplace image's disk minimum; comfortably runs Postgres + the API container (this service has no separate worker process, so it's an even lighter footprint than a producer/worker system would need). |
+
+The `docker-20-04` image ("Docker on Ubuntu 22.04") ships with Docker Engine + the Compose plugin pre-installed, removing a manual install step from the critical path.
+
+### 19.3 Resource segregation
+
+All resources were created inside a brand-new, dedicated DigitalOcean Project, kept separate from every other pre-existing resource in the (shared/team) account used for this deployment:
+
+```bash
+doctl projects create \
+  --name "urlshortener-interview-demo" \
+  --purpose "Interview take-home: URL shortener REST API service" \
+  --description "Segregated resources for the URL shortener DigitalOcean deployment" \
+  --environment Development
+# -> Project ID: 89cbe40d-0208-476b-b763-92374c826d7b
+
+doctl projects resources assign 89cbe40d-0208-476b-b763-92374c826d7b \
+  --resource=do:droplet:582219225
+```
+
+This is purely organizational, but it means cleanup later is "delete this one project's resources," not hunting for one droplet among many unrelated ones belonging to other people on the same account.
+
+### 19.4 Provisioning commands (as actually run)
+
+```bash
+# Droplet: smallest size that satisfies both the app and the Docker image's disk minimum.
+doctl compute droplet create urlshortener-interview-demo \
+  --region blr1 \
+  --size s-1vcpu-1gb \
+  --image docker-20-04 \
+  --ssh-keys 56642055 \
+  --tag-names interview-demo \
+  --wait
+# -> Droplet ID: 582219225, Public IP: 165.22.217.149, Status: active
+
+# Firewall: only SSH (22) and the API port (8000) are reachable from the internet.
+# Postgres's 5432 is NOT opened here -- the firewall is what actually keeps it
+# private on a public droplet, even though docker-compose.yml maps it to the
+# host for local-dev convenience.
+doctl compute firewall create \
+  --name "urlshortener-interview-demo-fw" \
+  --inbound-rules "protocol:tcp,ports:22,address:0.0.0.0/0,address:::/0 protocol:tcp,ports:8000,address:0.0.0.0/0,address:::/0" \
+  --outbound-rules "protocol:tcp,ports:1-65535,address:0.0.0.0/0,address:::/0 protocol:udp,ports:1-65535,address:0.0.0.0/0,address:::/0 protocol:icmp,ports:0,address:0.0.0.0/0,address:::/0" \
+  --droplet-ids 582219225
+```
+
+### 19.5 Shipping the code and deploying
+
+The project's own git history stayed local/GitHub-only; code was shipped to the droplet with `rsync` over SSH (simpler than setting up deploy keys for a throwaway demo box):
+
+```bash
+rsync -avz --delete \
+  --exclude '.venv' --exclude '__pycache__' --exclude '.pytest_cache' \
+  --exclude '.ruff_cache' --exclude '.specstory' --exclude '.git' \
+  --exclude '*.egg-info' --exclude '.coverage' --exclude 'htmlcov' \
+  -e "ssh -i ~/.ssh/poc_key" \
+  ./ root@165.22.217.149:/root/urlshortener-service/
+```
+
+One override was added on the droplet so the `short_url` returned by the API points at the droplet's real public IP instead of `localhost` (the value baked into `docker-compose.yml` for local dev):
+
+```yaml
+# docker-compose.override.yml (droplet only, not committed to the repo)
+services:
+  api:
+    environment:
+      BASE_URL: http://165.22.217.149:8000
+```
+
+Then, on the droplet, the exact same command a developer would run locally:
+
+```bash
+ssh -i ~/.ssh/poc_key root@165.22.217.149
+cd /root/urlshortener-service
+docker compose up --build -d
+```
+
+Real result — both services came up in the exact dependency order designed in `docker-compose.yml` (`db` healthy → `migrate` ran and exited 0 → `api` started and became healthy):
+
+```
+NAME                         IMAGE                      STATUS                    PORTS
+urlshortener-service-api-1   urlshortener-service-api   Up 11 seconds (healthy)   0.0.0.0:8000->8000/tcp
+urlshortener-service-db-1    postgres:16-alpine         Up 20 seconds (healthy)   0.0.0.0:5432->5432/tcp
+
+$ docker compose logs migrate --no-log-prefix
+INFO  [alembic.runtime.migration] Context impl PostgresqlImpl.
+INFO  [alembic.runtime.migration] Will assume transactional DDL.
+INFO  [alembic.runtime.migration] Running upgrade  -> e72743be510b, initial schema: short_urls
+```
+
+### 19.6 End-to-end verification from outside the droplet
+
+Every command below was run from a separate machine against the droplet's public IP over plain HTTP on port 8000 (no VPN, no SSH tunnel) — this proves the firewall, Docker port mapping, and app are all correctly wired together, not just that the containers are running.
+
+**Health, readiness, and request correlation:**
+
+```bash
+$ curl -s http://165.22.217.149:8000/health
+{"status":"ok"}
+
+$ curl -s http://165.22.217.149:8000/ready
+{"status":"ready"}
+
+$ curl -sD - -o /dev/null http://165.22.217.149:8000/health | grep -i x-request-id
+x-request-id: bff01cc5-e1a4-4f3a-bc68-55c7ddb57673
+```
+
+**Full create -> redirect -> metadata lifecycle, with the cache proven via the access count:**
+
+```bash
+$ curl -s -X POST http://165.22.217.149:8000/api/v1/urls \
+    -H 'Content-Type: application/json' \
+    -d '{"url": "https://example.com/some/very/long/path/for-do-e2e-test"}'
+{"code":"b2Hcsx7","short_url":"http://165.22.217.149:8000/b2Hcsx7", ...}
+
+$ curl -sD - -o /dev/null http://165.22.217.149:8000/b2Hcsx7 | grep -i HTTP   # -> 302 (DB read + cache populated)
+$ curl -sD - -o /dev/null http://165.22.217.149:8000/b2Hcsx7 | grep -i HTTP   # -> 302 (cache hit)
+
+$ curl -s http://165.22.217.149:8000/api/v1/urls/b2Hcsx7
+{"code":"b2Hcsx7", ..., "access_count":2, ...}
+```
+
+`access_count: 2` after exactly two redirects — including the second one, which was served from the in-process cache — is the concrete proof that a cache hit still counts as a real visit (Part 7).
+
+**Error paths, all verified live:**
+
+```bash
+$ curl -s -X POST .../api/v1/urls -d '{"url":"...","custom_alias":"do-e2e-demo"}'      # -> 201
+$ curl -s -X POST .../api/v1/urls -d '{"url":"...","custom_alias":"do-e2e-demo"}'      # -> 409 {"detail":"Alias 'do-e2e-demo' is already in use"}
+$ curl -s .../api/v1/urls/doesnotexist123                                              # -> 404 {"detail":"Short URL 'doesnotexist123' was not found"}
+$ curl -s -X POST .../api/v1/urls -d '{"url":"not-a-valid-url"}'                        # -> 422 (invalid URL)
+$ curl -s -X POST .../api/v1/urls -d '{"url":"...","custom_alias":"health"}'            # -> 422 (reserved word)
+```
+
+**Expiration, verified with a real clock, not a mocked one:**
+
+```bash
+$ curl -s -X POST .../api/v1/urls -d '{"url":"...","custom_alias":"do-e2e-expiring","expires_in_minutes":1}'
+{"code":"do-e2e-expiring", ..., "expires_at":"2026-07-04T09:13:14.323050Z"}
+
+$ curl -s -o /dev/null -w "%{http_code}\n" http://165.22.217.149:8000/do-e2e-expiring   # -> 302 (immediately)
+# ... waited 65 real seconds ...
+$ curl -s http://165.22.217.149:8000/do-e2e-expiring                                    # -> 410 {"detail":"Short URL 'do-e2e-expiring' has expired"}
+$ curl -s http://165.22.217.149:8000/api/v1/urls/do-e2e-expiring                        # -> 200, still readable, access_count:1
+```
+
+**The real concurrency race (Part 6.1), fired against the live server over real network latency, not a local test client:**
+
+```bash
+$ for i in 1 2; do
+    curl -s -X POST http://165.22.217.149:8000/api/v1/urls \
+      -d '{"url": "https://example.com/race-target", "custom_alias": "do-e2e-race"}' &
+  done; wait
+req2: HTTP 201
+req1: HTTP 409
+```
+
+The droplet's own structured JSON logs independently confirm the same story server-side (`docker compose logs api`):
+
+```
+{"message": "request_completed", "method": "POST", "path": "/api/v1/urls", "status_code": 201, ...}
+{"logger": "app.url_service", "message": "alias_conflict", "alias": "do-e2e-race"}
+{"message": "request_completed", "method": "POST", "path": "/api/v1/urls", "status_code": 409, ...}
+```
+
+This is the same insert-and-let-the-unique-index-decide flow described in Part 6.1, now proven against a real Postgres instance on a real cloud VM, racing two genuinely concurrent HTTP requests over the public internet — not two threads sharing one in-memory test database.
+
+### 19.7 Trade-offs and teardown (documented, not executed)
+
+- **No domain/TLS**: verification used plain HTTP on the droplet's public IP:8000. Out of scope for this pass since the goal was proving the deployment and app logic work, not standing up production-grade edge infrastructure. A real production rollout would put a domain + a reverse proxy (Caddy/nginx with Let's Encrypt) or a DigitalOcean Load Balancer in front of `api`, terminating TLS before traffic reaches the container.
+- **The droplet is intentionally left running** after this verification so it can be used for a live demo. It costs about $6/month while running.
+- **Teardown, when needed**, is a single project-scoped cleanup (not run here):
+
+```bash
+doctl compute droplet delete urlshortener-interview-demo --force
+doctl compute firewall delete 251226ac-c901-4120-affb-5fd7a4eb5ca0 --force
+doctl projects delete 89cbe40d-0208-476b-b763-92374c826d7b
+```
+
+### 19.8 New interview Q&A from this exercise
+
+**Q: "Have you actually deployed this anywhere, or only designed for deployment?"**
+A: Yes — it's running on a DigitalOcean droplet (`s-1vcpu-1gb`, Docker Compose, the same image built from this repo's `Dockerfile`), verified end-to-end over its public IP: health/ready checks, the full create -> redirect -> metadata lifecycle (with the cache proven via the access count), every error path (409/404/422/410), real link expiration with a real clock, and the actual concurrent-alias race — fired as two genuinely simultaneous HTTP requests over the public internet against a real Postgres instance, not a local test client.
+
+**Q: "What's different between this deployment and what you'd do for real production traffic?"**
+A: Three things, all purely infrastructural — no application code changes needed, which is the payoff of the layered design (Part 8): (1) TLS via a domain + reverse proxy or load balancer instead of raw HTTP on an IP; (2) a managed Postgres instance (e.g., DigitalOcean Managed Databases) instead of a `db` container sharing the same droplet as the app, so the database survives independently and gets automated backups; (3) multiple API instances behind a load balancer instead of one droplet running everything — safe by construction because correctness comes from the database (Part 6), not from anything one app instance remembers.
+
+---
