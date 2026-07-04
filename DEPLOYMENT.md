@@ -37,8 +37,8 @@ get the service running somewhere (your laptop, CI, or a cloud VM).
 ### 3.1 Clone and install
 
 ```bash
-git clone https://github.com/mishraishika24-pixel/urlshortner.git
-cd urlshortner
+git clone https://github.com/mishraishika24-pixel/url-shortener.git
+cd url-shortener
 make install        # creates .venv, installs the package + dev dependencies
 ```
 
