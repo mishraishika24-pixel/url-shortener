@@ -10,3 +10,7 @@ venv/
 htmlcov/
 *.db
 .DS_Store
+
+# IDE-local session/chat history logs -- not project source, may contain
+# sensitive session content (tokens, credentials pasted during a session).
+.specstory/
