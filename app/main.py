@@ -12,6 +12,8 @@ from fastapi import FastAPI
 from app.api.error_handlers import register_exception_handlers
 from app.api.middleware import RequestLoggingMiddleware
 from app.api.routes.health import router as health_router
+from app.api.routes.redirect import router as redirect_router
+from app.api.routes.urls import router as urls_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
 
@@ -32,6 +34,10 @@ def create_app() -> FastAPI:
     register_exception_handlers(app)
 
     app.include_router(health_router)
+    app.include_router(urls_router)
+    # Catch-all redirect route must be registered last: it matches
+    # `/{code}` and would otherwise shadow /health, /ready, /docs, etc.
+    app.include_router(redirect_router)
 
     logger.info("app_startup", extra={"environment": settings.environment})
     return app
